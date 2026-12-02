@@ -1,0 +1,45 @@
+# Build the two Horizon FEX CPU modules (libarm64ecfex.dll, libwow64fex.dll)
+# against the pinned FEX revision with horizon.patch applied. This is the part
+# of the runtime that lives in drive_c/windows/system32; the NRO is unchanged.
+name: Build FEX CPU modules
+on:
+  push:
+    branches: [main]
+    paths: ['horizon-wine/fex/**', '.github/workflows/build-fex-dlls.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      FEX_REVISION: 4f9c1f1e36443d22d7655477e34f51b95b685bf1
+      LLVM_MINGW: llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Fetch the DLL repository's tools
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/explorerTNT/autorun-horizon-dlls.git "$RUNNER_TEMP/hdll"
+          git -C "$RUNNER_TEMP/hdll" sparse-checkout set tools
+      - name: Install llvm-mingw
+        run: |
+          curl -fL --retry 3 -o /tmp/llvm-mingw.tar.xz "https://github.com/mstorsjo/llvm-mingw/releases/download/20260505/$LLVM_MINGW.tar.xz"
+          tar -xJf /tmp/llvm-mingw.tar.xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$LLVM_MINGW/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          export WINE_NX_JOBS="$(nproc)"
+          AUTORUN="$GITHUB_WORKSPACE" sh "$RUNNER_TEMP/hdll/tools/build-fex.sh"
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp "$GITHUB_WORKSPACE/horizon-wine/toolchains/build-fex-2611.1-horizon/Bin/libarm64ecfex.dll" out/
+          cp "$GITHUB_WORKSPACE/horizon-wine/toolchains/build-fex-2611.1-horizon/build-wow64/Bin/libwow64fex.dll" out/
+          cp -R "$GITHUB_WORKSPACE/horizon-wine/toolchains/build-fex-2611.1-horizon/payload" out/ 2>/dev/null || true
+          ls -la out out/payload 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fex-cpu-modules-2611.1
+          path: out
+          if-no-files-found: error

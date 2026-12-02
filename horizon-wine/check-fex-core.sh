@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 horizon_wine="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-source_dir="${WINE_NX_FEX_DIR:-$horizon_wine/toolchains/fex-2609}"
-build="${WINE_NX_FEX_CORE_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2609-core-check}"
+source_dir="${WINE_NX_FEX_DIR:-$horizon_wine/toolchains/fex-2611.1}"
+build="${WINE_NX_FEX_CORE_BUILD_DIR:-$horizon_wine/toolchains/build-fex-2611.1-core-check}"
 host_cc="${WINE_NX_HOST_CC:-/usr/bin/clang}"
 host_cxx="${WINE_NX_HOST_CXX:-/usr/bin/clang++}"
 test "$(uname -s)" = Linux && test "$(uname -m)" = aarch64
