@@ -33,11 +33,11 @@ jobs:
           AUTORUN="$GITHUB_WORKSPACE" sh "$RUNNER_TEMP/hdll/tools/build-fex.sh"
       - name: Collect
         run: |
+          # fex_payload.py validated the modules and stripped them into payload/
           mkdir -p out
-          cp "$GITHUB_WORKSPACE/horizon-wine/toolchains/build-fex-2611.1-horizon/Bin/libarm64ecfex.dll" out/
-          cp "$GITHUB_WORKSPACE/horizon-wine/toolchains/build-fex-2611.1-horizon/build-wow64/Bin/libwow64fex.dll" out/
-          cp -R "$GITHUB_WORKSPACE/horizon-wine/toolchains/build-fex-2611.1-horizon/payload" out/ 2>/dev/null || true
-          ls -la out out/payload 2>/dev/null || true
+          cp -R "$GITHUB_WORKSPACE/horizon-wine/toolchains/build-fex-2611.1-horizon/payload/." out/
+          ls -la out
+          sha256sum out/*.dll
       - uses: actions/upload-artifact@v4
         with:
           name: fex-cpu-modules-2611.1
