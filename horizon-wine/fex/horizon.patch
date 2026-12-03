@@ -1314,7 +1314,7 @@ index af59a6e..2c48d14 100644
  }
  
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 167ae27..c2936be 100644
+index 167ae27..54b3df7 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -50,7 +50,10 @@ $end_info$
@@ -1337,7 +1337,7 @@ index 167ae27..c2936be 100644
  }
  
  void PatchCallChecker() {
-@@ -347,11 +350,246 @@ bool InitSyscalls() {
+@@ -347,11 +350,247 @@ bool InitSyscalls() {
    return true;
  }
  
@@ -1398,7 +1398,7 @@ index 167ae27..c2936be 100644
 +
 +fextl::string ImageNameFromLoader(uint64_t Base) {
 +  fextl::string Name;
-+  const auto* Ldr = reinterpret_cast<const LdrDataView*>(GetCurrentPEB()->LdrData);
++  const auto* Ldr = reinterpret_cast<const LdrDataView*>(reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->LdrData);
 +  const LIST_ENTRY* Head = Ldr ? &Ldr->InMemoryOrderModuleList : nullptr;
 +  size_t Steps = 0;
 +  for (const LIST_ENTRY* Link = Head ? Head->Flink : nullptr; Link && Link != Head && Steps < MaxImageSnapshotEntries;
@@ -1463,7 +1463,7 @@ index 167ae27..c2936be 100644
 +  for (size_t i = 0; i < ImageSnapshotCount; i++) {
 +    const auto& Entry = ImageSnapshots[i];
 +    if (Address >= Entry.Base && Address < Entry.Base + Entry.Size) {
-+      Out = fmt::format("{}+{:X}", Entry.Name[0] ? Entry.Name : "<unnamed>", Address - Entry.Base);
++      Out = fextl::fmt::format("{}+{:X}", Entry.Name[0] ? Entry.Name : "<unnamed>", Address - Entry.Base);
 +      return true;
 +    }
 +  }
@@ -1490,7 +1490,7 @@ index 167ae27..c2936be 100644
 +    fextl::string TargetDesc;
 +    const auto Target = Address + static_cast<int64_t>(Rel);
 +    if (DescribeImageAddress(Target, TargetDesc)) {
-+      return fmt::format(" call {}", TargetDesc);
++      return fextl::fmt::format(" call {}", TargetDesc);
 +    }
 +    return fextl::string(" call");
 +  }
@@ -1533,7 +1533,7 @@ index 167ae27..c2936be 100644
 +  if (IsReadable(Rip) && IsReadable(Rip + 23)) {
 +    fextl::string Bytes;
 +    for (size_t i = 0; i < 24; i++) {
-+      Bytes += fmt::format("{:02X}", *reinterpret_cast<const uint8_t*>(Rip + i));
++      Bytes += fextl::fmt::format("{:02X}", *reinterpret_cast<const uint8_t*>(Rip + i));
 +    }
 +    LogMan::Msg::EFmt("  code: {}", Bytes);
 +  }
@@ -1561,7 +1561,8 @@ index 167ae27..c2936be 100644
 +    if (DescribeImageAddress(Value, Desc)) {
 +      Desc += PrecedingCallKind(Value);
 +    } else if (IsReadable(Value) && DescribeImageAddress(*reinterpret_cast<const uint64_t*>(Value), TargetDesc)) {
-+      Desc = "-> " + TargetDesc;
++      Desc = "-> ";
++      Desc += TargetDesc;
 +    } else {
 +      continue;
 +    }
@@ -1584,7 +1585,7 @@ index 167ae27..c2936be 100644
  }
  
  void HandleImageUnmap(uint64_t Address, uint64_t Size) {
-@@ -654,6 +892,7 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
+@@ -654,6 +893,7 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
    auto GuestContext = StoreStateToPackedECContext(Thread, HostContext.Fpcr, HostContext.Fpsr);
    LogMan::Msg::DFmt("pc: {:X} rip: {:X}", HostContext.Pc, GuestContext.Pc);
  
@@ -1592,7 +1593,7 @@ index 167ae27..c2936be 100644
    RaiseException(Thread, Rec, GuestContext);
  }
  
-@@ -783,6 +1022,9 @@ NTSTATUS ProcessInit() {
+@@ -783,6 +1023,9 @@ NTSTATUS ProcessInit() {
  
    FEX::Windows::Allocator::SetupHooks(NtDll);
    FEX::Windows::UnixLib::Init(NtDll);
@@ -1602,7 +1603,7 @@ index 167ae27..c2936be 100644
    if (FEX::Windows::UnixLib::Available()) {
      FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
    }
-@@ -855,6 +1097,17 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+@@ -855,6 +1098,17 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
    FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
    LogMan::Msg::DFmt("Exception: Code: {:X} Address: {:X}", Exception->ExceptionCode, reinterpret_cast<uintptr_t>(Exception->ExceptionAddress));
  
@@ -1620,7 +1621,7 @@ index 167ae27..c2936be 100644
    if (NativeContext->Pc == reinterpret_cast<uint64_t>(&ExitFunctionSuspendPoint)) {
      // A suspend interrupt can occur in ExitFunctionEC before InSimulation is unset and set SuspendDoorbell. If this
      // occurs then it is still our duty to cooperatively suspend with an appropriate context. To support this, after
-@@ -871,13 +1124,29 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+@@ -871,13 +1125,29 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
        return true;
      }
  
@@ -1651,7 +1652,7 @@ index 167ae27..c2936be 100644
        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
        if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
            CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
-@@ -909,6 +1178,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+@@ -909,6 +1179,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
    }
  
    if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
@@ -1662,7 +1663,7 @@ index 167ae27..c2936be 100644
      LogMan::Msg::DFmt("Passing through exception");
      return false;
    }
-@@ -952,6 +1225,8 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
+@@ -952,6 +1226,8 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
  
    const auto CPUArea = GetCPUArea();
    if (!CPUArea.ThreadState()) {
@@ -1671,7 +1672,7 @@ index 167ae27..c2936be 100644
      return STATUS_SUCCESS;
    }
  
-@@ -1141,6 +1416,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1141,6 +1417,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
    if (!InvalidationTracker || !ThreadState) {
      return;
    }
@@ -1689,7 +1690,7 @@ index 167ae27..c2936be 100644
  
    // On file read this can cause JIT code invalidations. FEX previously used to hold locks on `CodeInvalidationMutex` and `ThreadCreationMutex` during
    // this. This was a problem that file reads are blocking and may necessarily never return. A simple unit-test that holds a blocking read, then tries
-@@ -1190,6 +1476,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1190,6 +1477,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
  }
  
  NTSTATUS ThreadInit() {
@@ -1699,7 +1700,7 @@ index 167ae27..c2936be 100644
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
    const auto CPUArea = GetCPUArea();
-@@ -1221,6 +1510,12 @@ NTSTATUS ThreadInit() {
+@@ -1221,6 +1511,12 @@ NTSTATUS ThreadInit() {
    Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
  
    FEX::Windows::CallRetStack::InitializeThread(Thread);
@@ -1712,7 +1713,7 @@ index 167ae27..c2936be 100644
    Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
    Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
    CPUArea.StateFrame() = Thread->CurrentFrame;
-@@ -1276,14 +1571,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -1276,14 +1572,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
    if (!Self) {
      CONTEXT TmpContext;
      // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
@@ -1734,7 +1735,7 @@ index 167ae27..c2936be 100644
      return Err;
    }
  
-@@ -1307,6 +1606,12 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -1307,6 +1607,12 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
    // GDT and LDT are mirrored, only free one.
    delete[] ThreadState->CurrentFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT];
  
