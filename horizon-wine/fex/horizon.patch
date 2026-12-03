@@ -1,3 +1,242 @@
+diff --git a/FEXCore/include/FEXCore/Utils/Horizon.h b/FEXCore/include/FEXCore/Utils/Horizon.h
+new file mode 100644
+index 0000000..2c9e8e4
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/Horizon.h
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstddef>
++#include <cstdint>
++
++namespace FEXCore::Allocator {
++bool HorizonInitialize();
++bool HorizonAttachThread();
++void* HorizonAllocateJit(size_t Size);
++bool HorizonFreeJit(void* Pointer);
++void* HorizonWritableAddress(const void* Pointer);
++void HorizonFlushICache(void* Pointer, size_t Size);
++bool HorizonProtectCode(uint64_t Address, bool Enable);
++}
+diff --git a/Source/Windows/Common/CRT/HorizonHeap.cpp b/Source/Windows/Common/CRT/HorizonHeap.cpp
+new file mode 100644
+index 0000000..a760ca7
+--- /dev/null
++++ b/Source/Windows/Common/CRT/HorizonHeap.cpp
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: MIT
++#define _SECIMP
++#define _CRTIMP
++#include <cstdlib>
++#include "HorizonHeap.h"
++
++namespace Heap = FEX::Windows::HorizonHeap;
++
++void* calloc(size_t Count, size_t Size) {
++  return Heap::Calloc(Count, Size);
++}
++
++void free(void* Pointer) {
++  Heap::Free(Pointer);
++}
++
++void* malloc(size_t Size) {
++  return Heap::Allocate(Size);
++}
++
++void* realloc(void* Pointer, size_t Size) {
++  return Heap::Reallocate(Pointer, Size);
++}
++
++DLLEXPORT_FUNC(void*, _aligned_malloc, (size_t Size, size_t Alignment)) {
++  return Heap::Allocate(Size, Alignment);
++}
++
++DLLEXPORT_FUNC(void, _aligned_free, (void* Pointer)) {
++  Heap::Free(Pointer);
++}
+diff --git a/Source/Windows/Common/CRT/HorizonHeap.h b/Source/Windows/Common/CRT/HorizonHeap.h
+new file mode 100644
+index 0000000..e37f8d0
+--- /dev/null
++++ b/Source/Windows/Common/CRT/HorizonHeap.h
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cerrno>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include "../Priv.h"
++#include "unixlib.h"
++
++namespace FEX::Windows::HorizonHeap {
++NTSTATUS Call(unsigned Function, void* Args);
++struct alignas(16) Header {
++  void* Base;
++  size_t Size;
++};
++
++inline void* Allocate(size_t Size, size_t Alignment = 16, ULONG Flags = 0) {
++  if (!Alignment || (Alignment & (Alignment - 1))) {
++    errno = EINVAL;
++    return nullptr;
++  }
++  if (Alignment < alignof(Header)) Alignment = alignof(Header);
++  const size_t Padding = Alignment - alignof(Header);
++  if (Size > SIZE_MAX - sizeof(Header) - Padding) {
++    errno = ENOMEM;
++    return nullptr;
++  }
++  wine_nx_fex_heap Args {Size + sizeof(Header) + Padding, 0, (Flags & HEAP_ZERO_MEMORY) ? 1U : 0U};
++  if (Call(WINE_NX_FEX_HEAP_ALLOC, &Args)) {
++    errno = ENOMEM;
++    return nullptr;
++  }
++  void* Base = reinterpret_cast<void*>(Args.pointer);
++  const auto Address = (reinterpret_cast<uintptr_t>(Base) + sizeof(Header) + Alignment - 1) & ~(Alignment - 1);
++  auto* Data = reinterpret_cast<Header*>(Address) - 1;
++  Data->Base = Base;
++  Data->Size = Size;
++  return Data + 1;
++}
++
++inline void Free(void* Pointer) {
++  if (!Pointer) return;
++  wine_nx_fex_heap Args {0, reinterpret_cast<uintptr_t>((static_cast<Header*>(Pointer) - 1)->Base), 0};
++  Call(WINE_NX_FEX_HEAP_FREE, &Args);
++}
++
++inline size_t Size(void* Pointer) {
++  return Pointer ? (static_cast<Header*>(Pointer) - 1)->Size : 0;
++}
++
++inline void* Calloc(size_t Count, size_t Size) {
++  if (Size && Count > SIZE_MAX / Size) {
++    errno = ENOMEM;
++    return nullptr;
++  }
++  return Allocate(Count * Size, 16, HEAP_ZERO_MEMORY);
++}
++
++inline void* Reallocate(void* Pointer, size_t NewSize) {
++  if (!Pointer) return Allocate(NewSize);
++  if (!NewSize) {
++    Free(Pointer);
++    return nullptr;
++  }
++  if (NewSize > SIZE_MAX - sizeof(Header)) {
++    errno = ENOMEM;
++    return nullptr;
++  }
++  auto* Data = static_cast<Header*>(Pointer) - 1;
++  if (Data->Base == Data) {
++    wine_nx_fex_heap Args {NewSize + sizeof(Header), reinterpret_cast<uintptr_t>(Data), 0};
++    if (Call(WINE_NX_FEX_HEAP_REALLOC, &Args)) {
++      errno = ENOMEM;
++      return nullptr;
++    }
++    auto* NewData = reinterpret_cast<Header*>(Args.pointer);
++    NewData->Base = NewData;
++    NewData->Size = NewSize;
++    return NewData + 1;
++  }
++  void* Result = Allocate(NewSize);
++  if (Result) {
++    std::memcpy(Result, Pointer, NewSize < Data->Size ? NewSize : Data->Size);
++    Free(Pointer);
++  }
++  return Result;
++}
++
++inline int PosixMemalign(void** Result, size_t Alignment, size_t Size) {
++  if (Alignment < sizeof(void*) || (Alignment & (Alignment - 1))) return EINVAL;
++  void* Pointer = Allocate(Size, Alignment);
++  if (!Pointer) return ENOMEM;
++  *Result = Pointer;
++  return 0;
++}
++} // namespace FEX::Windows::HorizonHeap
+diff --git a/Source/Windows/Common/Horizon.cpp b/Source/Windows/Common/Horizon.cpp
+new file mode 100644
+index 0000000..46d7057
+--- /dev/null
++++ b/Source/Windows/Common/Horizon.cpp
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: MIT
++#include <FEXCore/Utils/Horizon.h>
++#include <FEXCore/Utils/LogManager.h>
++#include "FEXUnixLib.h"
++#include "unixlib.h"
++#include "jit_registry.h"
++#include <mutex>
++#include <libloaderapi.h>
++
++namespace FEXCore::Allocator {
++namespace {
++WineNX::FEX::JitRegistry Mappings;
++std::mutex MappingLock;
++
++NTSTATUS Call(unsigned Function, void* Args) {
++  return FEX::Windows::UnixLib::Call(static_cast<FEXUnixLibFunctions>(Function), Args);
++}
++}
++
++bool HorizonInitialize() {
++  if (!FEX::Windows::UnixLib::Available() && !FEX::Windows::UnixLib::Init(GetModuleHandleW(L"ntdll.dll"))) return false;
++  wine_nx_fex_query Args {WINE_NX_FEX_ABI_VERSION, sizeof(Args)};
++  return Call(WINE_NX_FEX_QUERY, &Args) == 0;
++}
++
++bool HorizonAttachThread() {
++  return Call(WINE_NX_FEX_ATTACH_THREAD, nullptr) == 0;
++}
++
++bool HorizonProtectCode(uint64_t Address, bool Enable) {
++  wine_nx_fex_protection Args {Address, Enable};
++  return Call(WINE_NX_FEX_PROTECT_CODE, &Args) == 0;
++}
++
++void* HorizonAllocateJit(size_t Size) {
++  std::scoped_lock Lock(MappingLock);
++  auto* Entry = Mappings.FindFree();
++  if (!Entry) return nullptr;
++  wine_nx_fex_memory Args {Size, 0, 0};
++  if (Call(WINE_NX_FEX_ALLOC, &Args)) return nullptr;
++  Mappings.Publish(Entry, Args.rx, Args.rw, Size);
++  return reinterpret_cast<void*>(Args.rx);
++}
++
++bool HorizonFreeJit(void* Pointer) {
++  std::scoped_lock Lock(MappingLock);
++  auto* Entry = Mappings.FindBase(reinterpret_cast<uintptr_t>(Pointer));
++  if (!Entry) return false;
++  wine_nx_fex_memory Args {Entry->Size.load(), reinterpret_cast<uintptr_t>(Pointer), 0};
++  if (Call(WINE_NX_FEX_FREE, &Args)) ERROR_AND_DIE_FMT("Horizon JIT release failed");
++  Entry->RX.store(0, std::memory_order_release);
++  return true;
++}
++
++void* HorizonWritableAddress(const void* Pointer) {
++  return reinterpret_cast<void*>(Mappings.WritableAddress(reinterpret_cast<uintptr_t>(Pointer)));
++}
++
++void HorizonFlushICache(void* Pointer, size_t Size) {
++  if (!Size) return;
++  if (HorizonWritableAddress(Pointer) == Pointer) {
++    __builtin___clear_cache(static_cast<char*>(Pointer), static_cast<char*>(Pointer) + Size);
++    return;
++  }
++  wine_nx_fex_memory Args {Size, reinterpret_cast<uintptr_t>(Pointer), 0};
++  if (Call(WINE_NX_FEX_FLUSH, &Args)) ERROR_AND_DIE_FMT("Horizon JIT cache flush failed");
++}
++}
++
++namespace FEX::Windows::HorizonHeap {
++NTSTATUS Call(unsigned Function, void* Args) {
++  return UnixLib::Call(static_cast<FEXUnixLibFunctions>(Function), Args);
++}
++}
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 8976588..df6bd49 100644
 --- a/CMakeLists.txt
@@ -1034,26 +1273,6 @@ index c4cadf4..3673d10 100644
    ::VirtualFree(Ptr, 0, MEM_RELEASE);
  }
  
-diff --git a/FEXCore/include/FEXCore/Utils/Horizon.h b/FEXCore/include/FEXCore/Utils/Horizon.h
-new file mode 100644
-index 0000000..2c9e8e4
---- /dev/null
-+++ b/FEXCore/include/FEXCore/Utils/Horizon.h
-@@ -0,0 +1,14 @@
-+// SPDX-License-Identifier: MIT
-+#pragma once
-+#include <cstddef>
-+#include <cstdint>
-+
-+namespace FEXCore::Allocator {
-+bool HorizonInitialize();
-+bool HorizonAttachThread();
-+void* HorizonAllocateJit(size_t Size);
-+bool HorizonFreeJit(void* Pointer);
-+void* HorizonWritableAddress(const void* Pointer);
-+void HorizonFlushICache(void* Pointer, size_t Size);
-+bool HorizonProtectCode(uint64_t Address, bool Enable);
-+}
 diff --git a/FEXCore/include/FEXCore/Utils/SHMStats.h b/FEXCore/include/FEXCore/Utils/SHMStats.h
 index c5844fe..23b32a3 100644
 --- a/FEXCore/include/FEXCore/Utils/SHMStats.h
@@ -1095,10 +1314,18 @@ index af59a6e..2c48d14 100644
  }
  
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 167ae27..cda6667 100644
+index 167ae27..7fd40d4 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
-@@ -209,7 +209,7 @@ void WriteModuleRVA(HMODULE Module, LONG RVA, T Data) {
+@@ -50,6 +50,7 @@ $end_info$
+ #include "BTInterface.h"
+ #include "Windows/Common/SHMStats.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstdio>
+ #include <type_traits>
+@@ -209,7 +210,7 @@ void WriteModuleRVA(HMODULE Module, LONG RVA, T Data) {
    ULONG Prot;
    NtProtectVirtualMemoryNative(NtCurrentProcess(), &ProtAddress, &ProtSize, PAGE_READWRITE, &Prot);
    *reinterpret_cast<T*>(Address) = Data;
@@ -1107,7 +1334,7 @@ index 167ae27..cda6667 100644
  }
  
  void PatchCallChecker() {
-@@ -783,6 +783,9 @@ NTSTATUS ProcessInit() {
+@@ -783,6 +784,9 @@ NTSTATUS ProcessInit() {
  
    FEX::Windows::Allocator::SetupHooks(NtDll);
    FEX::Windows::UnixLib::Init(NtDll);
@@ -1117,7 +1344,46 @@ index 167ae27..cda6667 100644
    if (FEX::Windows::UnixLib::Available()) {
      FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
    }
-@@ -877,7 +880,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+@@ -855,6 +859,17 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+   LogMan::Msg::DFmt("Exception: Code: {:X} Address: {:X}", Exception->ExceptionCode, reinterpret_cast<uintptr_t>(Exception->ExceptionAddress));
+ 
++  static std::atomic<uint32_t> ExceptionCount;
++  const auto Count = ExceptionCount.fetch_add(1, std::memory_order_relaxed) + 1;
++  if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Count <= 128 || Count % 4096 == 0) {
++    const auto* Info = Exception->ExceptionInformation;
++    LogMan::Msg::EFmt("exception #{}: code {:X} at {:X} info {:X}/{:X}/{:X} pc {:X} sp {:X} x17 {:X} tid {:X} thread {:X} rip {:X} callret_sp {:X}",
++                      Count, static_cast<uint32_t>(Exception->ExceptionCode), reinterpret_cast<uint64_t>(Exception->ExceptionAddress), Info[0],
++                      Exception->NumberParameters > 1 ? Info[1] : 0, Exception->NumberParameters > 2 ? Info[2] : 0, NativeContext->Pc,
++                      NativeContext->Sp, NativeContext->X17, GetCurrentThreadId(), reinterpret_cast<uint64_t>(Thread),
++                      Thread->CurrentFrame->State.rip, Thread->CurrentFrame->State.callret_sp);
++  }
++
+   if (NativeContext->Pc == reinterpret_cast<uint64_t>(&ExitFunctionSuspendPoint)) {
+     // A suspend interrupt can occur in ExitFunctionEC before InSimulation is unset and set SuspendDoorbell. If this
+     // occurs then it is still our duty to cooperatively suspend with an appropriate context. To support this, after
+@@ -871,13 +886,29 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+       return true;
+     }
+ 
++    const uint64_t EnterEC = CPUArea.DispatcherLoopTopEnterEC();
++    if (Exception->ExceptionInformation[0] == 0 && NativeContext->Pc >= EnterEC && NativeContext->Pc < EnterEC + 0x80 &&
++        (FaultAddress == NativeContext->X17 || FaultAddress == NativeContext->X17 + 8)) {
++      const auto Info = FEX::Windows::CallRetStack::GetInfoThread(Thread);
++      LogMan::Msg::EFmt("EC entry read past call-ret stack: pc {:X} fault {:X} tid {:X} x9 {:X} callret_sp {:X} stack {:X}-{:X} "
++                        "frame {:X} thread {:X} emu stack {:X}-{:X} code {:X} at {:X} sp {:X} -> reset {:X}",
++                        NativeContext->Pc, FaultAddress, GetCurrentThreadId(), NativeContext->X9, NativeContext->X17,
++                        Info.AllocationBase, Info.AllocationEnd, reinterpret_cast<uint64_t>(CPUArea.StateFrame()),
++                        reinterpret_cast<uint64_t>(Thread), CPUArea.EmulatorStackLimit(), CPUArea.EmulatorStackBase(),
++                        static_cast<uint32_t>(Exception->ExceptionCode), reinterpret_cast<uint64_t>(Exception->ExceptionAddress),
++                        NativeContext->Sp, Info.DefaultLocation);
++      NativeContext->X17 = Info.DefaultLocation;
++      return true;
++    }
++
+     if (FEX::Windows::JITGuardPage::HandleJITGuardPage(Thread, reinterpret_cast<void*>(FaultAddress), NativeContext->X,
+                                                        reinterpret_cast<__uint128_t*>(NativeContext->V), &NativeContext->Pc)) {
+       return true;
      }
  
      std::scoped_lock Lock(ThreadCreationMutex);
@@ -1127,7 +1393,27 @@ index 167ae27..cda6667 100644
        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
        if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
            CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
-@@ -1141,6 +1145,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -909,6 +940,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+   }
+ 
+   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
++    if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
++      LogMan::Msg::EFmt("passing through access violation: fault {:X} pc {:X} sp {:X} tid {:X}", Exception->ExceptionInformation[1],
++                        NativeContext->Pc, NativeContext->Sp, GetCurrentThreadId());
++    }
+     LogMan::Msg::DFmt("Passing through exception");
+     return false;
+   }
+@@ -952,6 +987,8 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
+ 
+   const auto CPUArea = GetCPUArea();
+   if (!CPUArea.ThreadState()) {
++    LogMan::Msg::EFmt("exception without thread state: code {:X} at {:X} pc {:X} tid {:X}", static_cast<uint32_t>(Exception->ExceptionCode),
++                      reinterpret_cast<uint64_t>(Exception->ExceptionAddress), NativeContext->Pc, GetCurrentThreadId());
+     return STATUS_SUCCESS;
+   }
+ 
+@@ -1141,6 +1178,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
    if (!InvalidationTracker || !ThreadState) {
      return;
    }
@@ -1145,7 +1431,7 @@ index 167ae27..cda6667 100644
  
    // On file read this can cause JIT code invalidations. FEX previously used to hold locks on `CodeInvalidationMutex` and `ThreadCreationMutex` during
    // this. This was a problem that file reads are blocking and may necessarily never return. A simple unit-test that holds a blocking read, then tries
-@@ -1190,6 +1205,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1190,6 +1238,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
  }
  
  NTSTATUS ThreadInit() {
@@ -1155,7 +1441,20 @@ index 167ae27..cda6667 100644
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
    const auto CPUArea = GetCPUArea();
-@@ -1276,14 +1294,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -1221,6 +1272,12 @@ NTSTATUS ThreadInit() {
+   Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
+ 
+   FEX::Windows::CallRetStack::InitializeThread(Thread);
++  {
++    const auto Info = FEX::Windows::CallRetStack::GetInfoThread(Thread);
++    LogMan::Msg::EFmt("thread init: tid {:X} thread {:X} frame {:X} call-ret stack {:X}-{:X}", GetCurrentThreadId(),
++                      reinterpret_cast<uint64_t>(Thread), reinterpret_cast<uint64_t>(Thread->CurrentFrame), Info.AllocationBase,
++                      Info.AllocationEnd);
++  }
+   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
+   Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
+   CPUArea.StateFrame() = Thread->CurrentFrame;
+@@ -1276,14 +1333,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
    if (!Self) {
      CONTEXT TmpContext;
      // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
@@ -1177,6 +1476,19 @@ index 167ae27..cda6667 100644
      return Err;
    }
  
+@@ -1307,6 +1368,12 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+   // GDT and LDT are mirrored, only free one.
+   delete[] ThreadState->CurrentFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT];
+ 
++  {
++    const auto Info = FEX::Windows::CallRetStack::GetInfoThread(ThreadState);
++    LogMan::Msg::EFmt("thread term: tid {:X} thread {:X} frame {:X} call-ret stack {:X}-{:X} self {}", ThreadTID,
++                      reinterpret_cast<uint64_t>(ThreadState), reinterpret_cast<uint64_t>(ThreadState->CurrentFrame), Info.AllocationBase,
++                      Info.AllocationEnd, Self);
++  }
+   FEX::Windows::CallRetStack::DestroyThread(ThreadState);
+   CTX->DestroyThread(ThreadState);
+   ::VirtualFree(reinterpret_cast<void*>(CPUArea.EmulatorStackLimit()), 0, MEM_RELEASE);
 diff --git a/Source/Windows/Common/CMakeLists.txt b/Source/Windows/Common/CMakeLists.txt
 index 0a65c99..ca44219 100644
 --- a/Source/Windows/Common/CMakeLists.txt
@@ -1319,145 +1631,28 @@ index addea79..4d374b5 100644
 +#endif
  }
  } // namespace FEX::Windows
-diff --git a/Source/Windows/Common/CRT/HorizonHeap.cpp b/Source/Windows/Common/CRT/HorizonHeap.cpp
-new file mode 100644
-index 0000000..a760ca7
---- /dev/null
-+++ b/Source/Windows/Common/CRT/HorizonHeap.cpp
-@@ -0,0 +1,31 @@
-+// SPDX-License-Identifier: MIT
-+#define _SECIMP
-+#define _CRTIMP
-+#include <cstdlib>
-+#include "HorizonHeap.h"
-+
-+namespace Heap = FEX::Windows::HorizonHeap;
-+
-+void* calloc(size_t Count, size_t Size) {
-+  return Heap::Calloc(Count, Size);
-+}
-+
-+void free(void* Pointer) {
-+  Heap::Free(Pointer);
-+}
-+
-+void* malloc(size_t Size) {
-+  return Heap::Allocate(Size);
-+}
-+
-+void* realloc(void* Pointer, size_t Size) {
-+  return Heap::Reallocate(Pointer, Size);
-+}
-+
-+DLLEXPORT_FUNC(void*, _aligned_malloc, (size_t Size, size_t Alignment)) {
-+  return Heap::Allocate(Size, Alignment);
-+}
-+
-+DLLEXPORT_FUNC(void, _aligned_free, (void* Pointer)) {
-+  Heap::Free(Pointer);
-+}
-diff --git a/Source/Windows/Common/CRT/HorizonHeap.h b/Source/Windows/Common/CRT/HorizonHeap.h
-new file mode 100644
-index 0000000..e37f8d0
---- /dev/null
-+++ b/Source/Windows/Common/CRT/HorizonHeap.h
-@@ -0,0 +1,96 @@
-+// SPDX-License-Identifier: MIT
-+#pragma once
-+#include <cerrno>
-+#include <cstddef>
-+#include <cstdint>
-+#include <cstring>
-+#include "../Priv.h"
-+#include "unixlib.h"
-+
-+namespace FEX::Windows::HorizonHeap {
-+NTSTATUS Call(unsigned Function, void* Args);
-+struct alignas(16) Header {
-+  void* Base;
-+  size_t Size;
-+};
-+
-+inline void* Allocate(size_t Size, size_t Alignment = 16, ULONG Flags = 0) {
-+  if (!Alignment || (Alignment & (Alignment - 1))) {
-+    errno = EINVAL;
-+    return nullptr;
-+  }
-+  if (Alignment < alignof(Header)) Alignment = alignof(Header);
-+  const size_t Padding = Alignment - alignof(Header);
-+  if (Size > SIZE_MAX - sizeof(Header) - Padding) {
-+    errno = ENOMEM;
-+    return nullptr;
-+  }
-+  wine_nx_fex_heap Args {Size + sizeof(Header) + Padding, 0, (Flags & HEAP_ZERO_MEMORY) ? 1U : 0U};
-+  if (Call(WINE_NX_FEX_HEAP_ALLOC, &Args)) {
-+    errno = ENOMEM;
-+    return nullptr;
-+  }
-+  void* Base = reinterpret_cast<void*>(Args.pointer);
-+  const auto Address = (reinterpret_cast<uintptr_t>(Base) + sizeof(Header) + Alignment - 1) & ~(Alignment - 1);
-+  auto* Data = reinterpret_cast<Header*>(Address) - 1;
-+  Data->Base = Base;
-+  Data->Size = Size;
-+  return Data + 1;
-+}
-+
-+inline void Free(void* Pointer) {
-+  if (!Pointer) return;
-+  wine_nx_fex_heap Args {0, reinterpret_cast<uintptr_t>((static_cast<Header*>(Pointer) - 1)->Base), 0};
-+  Call(WINE_NX_FEX_HEAP_FREE, &Args);
-+}
-+
-+inline size_t Size(void* Pointer) {
-+  return Pointer ? (static_cast<Header*>(Pointer) - 1)->Size : 0;
-+}
-+
-+inline void* Calloc(size_t Count, size_t Size) {
-+  if (Size && Count > SIZE_MAX / Size) {
-+    errno = ENOMEM;
-+    return nullptr;
-+  }
-+  return Allocate(Count * Size, 16, HEAP_ZERO_MEMORY);
-+}
-+
-+inline void* Reallocate(void* Pointer, size_t NewSize) {
-+  if (!Pointer) return Allocate(NewSize);
-+  if (!NewSize) {
-+    Free(Pointer);
-+    return nullptr;
-+  }
-+  if (NewSize > SIZE_MAX - sizeof(Header)) {
-+    errno = ENOMEM;
-+    return nullptr;
-+  }
-+  auto* Data = static_cast<Header*>(Pointer) - 1;
-+  if (Data->Base == Data) {
-+    wine_nx_fex_heap Args {NewSize + sizeof(Header), reinterpret_cast<uintptr_t>(Data), 0};
-+    if (Call(WINE_NX_FEX_HEAP_REALLOC, &Args)) {
-+      errno = ENOMEM;
-+      return nullptr;
-+    }
-+    auto* NewData = reinterpret_cast<Header*>(Args.pointer);
-+    NewData->Base = NewData;
-+    NewData->Size = NewSize;
-+    return NewData + 1;
-+  }
-+  void* Result = Allocate(NewSize);
-+  if (Result) {
-+    std::memcpy(Result, Pointer, NewSize < Data->Size ? NewSize : Data->Size);
-+    Free(Pointer);
-+  }
-+  return Result;
-+}
-+
-+inline int PosixMemalign(void** Result, size_t Alignment, size_t Size) {
-+  if (Alignment < sizeof(void*) || (Alignment & (Alignment - 1))) return EINVAL;
-+  void* Pointer = Allocate(Size, Alignment);
-+  if (!Pointer) return ENOMEM;
-+  *Result = Pointer;
-+  return 0;
-+}
-+} // namespace FEX::Windows::HorizonHeap
+diff --git a/Source/Windows/Common/CallRetStack.h b/Source/Windows/Common/CallRetStack.h
+index 215591b..26c6a35 100644
+--- a/Source/Windows/Common/CallRetStack.h
++++ b/Source/Windows/Common/CallRetStack.h
+@@ -5,6 +5,7 @@
+ #include <FEXCore/Utils/Allocator.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
++#include <processthreadsapi.h>
+ 
+ namespace FEX::Windows::CallRetStack {
+ struct CallRetStackInfo {
+@@ -44,7 +45,8 @@ void DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
+ bool HandleAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t& CallRetSPReg) {
+   auto CallRetStackInfo = GetInfoThread(Thread);
+   if (Address >= CallRetStackInfo.AllocationBase && Address < CallRetStackInfo.AllocationEnd) {
+-    LogMan::Msg::DFmt("Call-ret stack inbalance: {:X}", Address);
++    LogMan::Msg::EFmt("call-ret stack access: tid {:X} addr {:X} x17 {:X} range {:X}-{:X} -> {:X}", GetCurrentThreadId(), Address,
++                      CallRetSPReg, CallRetStackInfo.AllocationBase, CallRetStackInfo.AllocationEnd, CallRetStackInfo.DefaultLocation);
+     CallRetSPReg = CallRetStackInfo.DefaultLocation;
+     return true;
+   }
 diff --git a/Source/Windows/Common/FEXUnixLib.cpp b/Source/Windows/Common/FEXUnixLib.cpp
 index 061431a..76574f0 100644
 --- a/Source/Windows/Common/FEXUnixLib.cpp
@@ -1483,86 +1678,6 @@ index 061431a..76574f0 100644
    return true;
  }
  
-diff --git a/Source/Windows/Common/Horizon.cpp b/Source/Windows/Common/Horizon.cpp
-new file mode 100644
-index 0000000..46d7057
---- /dev/null
-+++ b/Source/Windows/Common/Horizon.cpp
-@@ -0,0 +1,74 @@
-+// SPDX-License-Identifier: MIT
-+#include <FEXCore/Utils/Horizon.h>
-+#include <FEXCore/Utils/LogManager.h>
-+#include "FEXUnixLib.h"
-+#include "unixlib.h"
-+#include "jit_registry.h"
-+#include <mutex>
-+#include <libloaderapi.h>
-+
-+namespace FEXCore::Allocator {
-+namespace {
-+WineNX::FEX::JitRegistry Mappings;
-+std::mutex MappingLock;
-+
-+NTSTATUS Call(unsigned Function, void* Args) {
-+  return FEX::Windows::UnixLib::Call(static_cast<FEXUnixLibFunctions>(Function), Args);
-+}
-+}
-+
-+bool HorizonInitialize() {
-+  if (!FEX::Windows::UnixLib::Available() && !FEX::Windows::UnixLib::Init(GetModuleHandleW(L"ntdll.dll"))) return false;
-+  wine_nx_fex_query Args {WINE_NX_FEX_ABI_VERSION, sizeof(Args)};
-+  return Call(WINE_NX_FEX_QUERY, &Args) == 0;
-+}
-+
-+bool HorizonAttachThread() {
-+  return Call(WINE_NX_FEX_ATTACH_THREAD, nullptr) == 0;
-+}
-+
-+bool HorizonProtectCode(uint64_t Address, bool Enable) {
-+  wine_nx_fex_protection Args {Address, Enable};
-+  return Call(WINE_NX_FEX_PROTECT_CODE, &Args) == 0;
-+}
-+
-+void* HorizonAllocateJit(size_t Size) {
-+  std::scoped_lock Lock(MappingLock);
-+  auto* Entry = Mappings.FindFree();
-+  if (!Entry) return nullptr;
-+  wine_nx_fex_memory Args {Size, 0, 0};
-+  if (Call(WINE_NX_FEX_ALLOC, &Args)) return nullptr;
-+  Mappings.Publish(Entry, Args.rx, Args.rw, Size);
-+  return reinterpret_cast<void*>(Args.rx);
-+}
-+
-+bool HorizonFreeJit(void* Pointer) {
-+  std::scoped_lock Lock(MappingLock);
-+  auto* Entry = Mappings.FindBase(reinterpret_cast<uintptr_t>(Pointer));
-+  if (!Entry) return false;
-+  wine_nx_fex_memory Args {Entry->Size.load(), reinterpret_cast<uintptr_t>(Pointer), 0};
-+  if (Call(WINE_NX_FEX_FREE, &Args)) ERROR_AND_DIE_FMT("Horizon JIT release failed");
-+  Entry->RX.store(0, std::memory_order_release);
-+  return true;
-+}
-+
-+void* HorizonWritableAddress(const void* Pointer) {
-+  return reinterpret_cast<void*>(Mappings.WritableAddress(reinterpret_cast<uintptr_t>(Pointer)));
-+}
-+
-+void HorizonFlushICache(void* Pointer, size_t Size) {
-+  if (!Size) return;
-+  if (HorizonWritableAddress(Pointer) == Pointer) {
-+    __builtin___clear_cache(static_cast<char*>(Pointer), static_cast<char*>(Pointer) + Size);
-+    return;
-+  }
-+  wine_nx_fex_memory Args {Size, reinterpret_cast<uintptr_t>(Pointer), 0};
-+  if (Call(WINE_NX_FEX_FLUSH, &Args)) ERROR_AND_DIE_FMT("Horizon JIT cache flush failed");
-+}
-+}
-+
-+namespace FEX::Windows::HorizonHeap {
-+NTSTATUS Call(unsigned Function, void* Args) {
-+  return UnixLib::Call(static_cast<FEXUnixLibFunctions>(Function), Args);
-+}
-+}
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
 index 155403d..d3f1e75 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
@@ -1747,11 +1862,102 @@ index d2a80bc..9f2b156 100644
    std::shared_mutex IntervalsLock;
    FEXCore::Context::Context& CTX;
    const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;
+diff --git a/Source/Windows/Common/Logging.cpp b/Source/Windows/Common/Logging.cpp
+index 21fbdfd..af58cf5 100644
+--- a/Source/Windows/Common/Logging.cpp
++++ b/Source/Windows/Common/Logging.cpp
+@@ -3,6 +3,7 @@
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Utils/LogManager.h>
+ 
++#include <atomic>
+ #include <cstdio>
+ #include <ntstatus.h>
+ #include <windef.h>
+@@ -12,23 +13,33 @@
+ namespace {
+ void (*WineDbgOut)(const char* Message);
+ FILE* LogFile;
++size_t DebugLogBytes;
++size_t TotalLogBytes;
++std::atomic_flag LogLock = ATOMIC_FLAG_INIT;
+ 
+-static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
+-  const auto Output = fextl::fmt::format("{} {:X} {}\n", LogMan::DebugLevelStr(Level), GetCurrentThreadId(), Message);
++template<typename T>
++static void WriteLog(LogMan::DebugLevels Level, const T& Output) {
+   if (WineDbgOut) {
+     WineDbgOut(Output.c_str());
+   } else if (LogFile) {
++    if (TotalLogBytes > (16u << 20)) return;
++    if (Level == LogMan::DEBUG && DebugLogBytes > (1u << 20)) return;
++    if (LogLock.test_and_set(std::memory_order_acquire)) return;
++    DebugLogBytes += Output.size();
++    TotalLogBytes += Output.size();
+     fwrite(Output.c_str(), 1, Output.size(), LogFile);
++    LogLock.clear(std::memory_order_release);
+   }
+ }
+ 
++static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
++  const auto Output = fextl::fmt::format("{} {:X} {}\n", LogMan::DebugLevelStr(Level), GetCurrentThreadId(), Message);
++  WriteLog(Level, Output);
++}
++
+ static void AssertHandler(const char* Message) {
+   const auto Output = fextl::fmt::format("A {}\n", Message);
+-  if (WineDbgOut) {
+-    WineDbgOut(Output.c_str());
+-  } else if (LogFile) {
+-    fwrite(Output.c_str(), 1, Output.size(), LogFile);
+-  }
++  WriteLog(LogMan::ASSERT, Output);
+ }
+ } // namespace
+ 
+@@ -40,17 +51,26 @@ void UnimplementedLog(const char* Func) {
+ } // namespace FEX::Windows::Logging
+ namespace FEX::Windows::Logging {
+ void Init() {
++#ifdef FEX_HORIZON
++  const bool Silent {false};
++#else
+   FEX_CONFIG_OPT(SilentLog, SILENTLOG);
+-  if (SilentLog()) {
++  const bool Silent {SilentLog()};
++  WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
++#endif
++  if (Silent) {
+     return;
+   }
+ 
+-  WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
++  fextl::string Path;
+   if (!WineDbgOut) {
+-    const auto Path = fextl::fmt::format("{}\\fex-{}.log", getenv("LOCALAPPDATA"), GetCurrentProcessId());
++    Path = fextl::fmt::format("{}\\fex-{}.log", getenv("LOCALAPPDATA"), GetCurrentProcessId());
+     LogFile = fopen(Path.c_str(), "a");
+   }
+   LogMan::Throw::InstallHandler(AssertHandler);
+   LogMan::Msg::InstallHandler(MsgHandler);
++  if (LogFile) {
++    LogMan::Msg::EFmt("logging to {}", Path);
++  }
+ }
+ } // namespace FEX::Windows::Logging
 diff --git a/Source/Windows/Common/OvercommitTracker.h b/Source/Windows/Common/OvercommitTracker.h
-index ba521e8..440433e 100644
+index ba521e8..d13766a 100644
 --- a/Source/Windows/Common/OvercommitTracker.h
 +++ b/Source/Windows/Common/OvercommitTracker.h
-@@ -12,7 +12,7 @@ namespace FEX::Windows {
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include <FEXCore/Utils/IntervalList.h>
++#include <FEXCore/Utils/LogManager.h>
+ #include <thread>
+ #include <shared_mutex>
+ 
+@@ -12,7 +13,7 @@ namespace FEX::Windows {
   */
  class OvercommitTracker {
  private:
@@ -1760,7 +1966,7 @@ index ba521e8..440433e 100644
    FEXCore::IntervalList<uint64_t> OvercommitIntervals;
    std::shared_mutex OvercommitIntervalsMutex;
  
-@@ -35,15 +35,18 @@ public:
+@@ -35,15 +36,24 @@ public:
      auto Query = OvercommitIntervals.Query(FaultAddress);
  
      if (Query.Enclosed) {
@@ -1777,7 +1983,13 @@ index ba521e8..440433e 100644
          static constexpr size_t MaxFaultCommitSize = 1024 * 64;
          const auto AlignedFaultAddress = reinterpret_cast<void*>(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK);
 -        VirtualAlloc(AlignedFaultAddress, std::min(Query.Size, MaxFaultCommitSize), MEM_COMMIT, PAGE_READWRITE);
-+        return VirtualAlloc(AlignedFaultAddress, std::min(Query.Size, MaxFaultCommitSize), MEM_COMMIT, PAGE_READWRITE) != nullptr;
++        const auto CommitSize = std::min(Query.Size, MaxFaultCommitSize);
++        const auto Committed = VirtualAlloc(AlignedFaultAddress, CommitSize, MEM_COMMIT, PAGE_READWRITE);
++        if (!Committed) {
++          LogMan::Msg::EFmt("overcommit page commit failed: page {:X} size {:X}", reinterpret_cast<uint64_t>(AlignedFaultAddress),
++                            static_cast<uint64_t>(CommitSize));
++        }
++        return Committed != nullptr;
        }
        return true;
      }
@@ -2043,150 +2255,3 @@ index 2534ee4..dd8ae13 100644
  void WINAPI RtlReleasePebLock(void);
  void WINAPI RtlReleaseSRWLockExclusive(RTL_SRWLOCK*);
  NTSTATUS WINAPI RtlSleepConditionVariableSRW(RTL_CONDITION_VARIABLE*, RTL_SRWLOCK*, const LARGE_INTEGER*, ULONG);
-diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index cda6667..1ff51a9 100644
---- a/Source/Windows/ARM64EC/Module.cpp
-+++ b/Source/Windows/ARM64EC/Module.cpp
-@@ -874,6 +874,19 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
-       return true;
-     }
- 
-+    const uint64_t EnterEC = CPUArea.DispatcherLoopTopEnterEC();
-+    if (Exception->ExceptionInformation[0] == 0 && NativeContext->Pc >= EnterEC && NativeContext->Pc < EnterEC + 0x80 &&
-+        (FaultAddress == NativeContext->X17 || FaultAddress == NativeContext->X17 + 8)) {
-+      const auto Info = FEX::Windows::CallRetStack::GetInfoThread(Thread);
-+      LogMan::Msg::EFmt("EC entry read past call-ret stack: pc {:X} fault {:X} tid {:X} x9 {:X} callret_sp {:X} stack {:X}-{:X} "
-+                        "frame {:X} thread {:X} emu stack {:X}-{:X}",
-+                        NativeContext->Pc, FaultAddress, GetCurrentThreadId(), NativeContext->X9, NativeContext->X17,
-+                        Info.AllocationBase, Info.AllocationEnd, reinterpret_cast<uint64_t>(CPUArea.StateFrame()),
-+                        reinterpret_cast<uint64_t>(Thread), CPUArea.EmulatorStackLimit(), CPUArea.EmulatorStackBase());
-+      NativeContext->X17 = Info.DefaultLocation;
-+      return true;
-+    }
-+
-     if (FEX::Windows::JITGuardPage::HandleJITGuardPage(Thread, reinterpret_cast<void*>(FaultAddress), NativeContext->X,
-                                                        reinterpret_cast<__uint128_t*>(NativeContext->V), &NativeContext->Pc)) {
-       return true;
-@@ -913,6 +926,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
-   }
- 
-   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
-+    if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
-+      LogMan::Msg::EFmt("passing through access violation: fault {:X} pc {:X} sp {:X} tid {:X}", Exception->ExceptionInformation[1],
-+                        NativeContext->Pc, NativeContext->Sp, GetCurrentThreadId());
-+    }
-     LogMan::Msg::DFmt("Passing through exception");
-     return false;
-   }
-@@ -956,6 +973,8 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
- 
-   const auto CPUArea = GetCPUArea();
-   if (!CPUArea.ThreadState()) {
-+    LogMan::Msg::EFmt("exception without thread state: code {:X} at {:X} pc {:X} tid {:X}", static_cast<uint32_t>(Exception->ExceptionCode),
-+                      reinterpret_cast<uint64_t>(Exception->ExceptionAddress), NativeContext->Pc, GetCurrentThreadId());
-     return STATUS_SUCCESS;
-   }
- 
-@@ -1239,6 +1258,12 @@ NTSTATUS ThreadInit() {
-   Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
- 
-   FEX::Windows::CallRetStack::InitializeThread(Thread);
-+  {
-+    const auto Info = FEX::Windows::CallRetStack::GetInfoThread(Thread);
-+    LogMan::Msg::EFmt("thread init: tid {:X} thread {:X} frame {:X} call-ret stack {:X}-{:X}", GetCurrentThreadId(),
-+                      reinterpret_cast<uint64_t>(Thread), reinterpret_cast<uint64_t>(Thread->CurrentFrame), Info.AllocationBase,
-+                      Info.AllocationEnd);
-+  }
-   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
-   Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
-   CPUArea.StateFrame() = Thread->CurrentFrame;
-@@ -1329,6 +1354,12 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
-   // GDT and LDT are mirrored, only free one.
-   delete[] ThreadState->CurrentFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT];
- 
-+  {
-+    const auto Info = FEX::Windows::CallRetStack::GetInfoThread(ThreadState);
-+    LogMan::Msg::EFmt("thread term: tid {:X} thread {:X} frame {:X} call-ret stack {:X}-{:X} self {}", ThreadTID,
-+                      reinterpret_cast<uint64_t>(ThreadState), reinterpret_cast<uint64_t>(ThreadState->CurrentFrame), Info.AllocationBase,
-+                      Info.AllocationEnd, Self);
-+  }
-   FEX::Windows::CallRetStack::DestroyThread(ThreadState);
-   CTX->DestroyThread(ThreadState);
-   ::VirtualFree(reinterpret_cast<void*>(CPUArea.EmulatorStackLimit()), 0, MEM_RELEASE);
-diff --git a/Source/Windows/Common/Logging.cpp b/Source/Windows/Common/Logging.cpp
-index 21fbdfd..469cbb5 100644
---- a/Source/Windows/Common/Logging.cpp
-+++ b/Source/Windows/Common/Logging.cpp
-@@ -12,23 +12,28 @@
- namespace {
- void (*WineDbgOut)(const char* Message);
- FILE* LogFile;
-+size_t DebugLogBytes;
- 
--static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
--  const auto Output = fextl::fmt::format("{} {:X} {}\n", LogMan::DebugLevelStr(Level), GetCurrentThreadId(), Message);
-+template<typename T>
-+static void WriteLog(LogMan::DebugLevels Level, const T& Output) {
-   if (WineDbgOut) {
-     WineDbgOut(Output.c_str());
-   } else if (LogFile) {
-+    if (Level == LogMan::DEBUG && DebugLogBytes > (16u << 20)) return;
-+    DebugLogBytes += Output.size();
-     fwrite(Output.c_str(), 1, Output.size(), LogFile);
-+    fflush(LogFile);
-   }
- }
- 
-+static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
-+  const auto Output = fextl::fmt::format("{} {:X} {}\n", LogMan::DebugLevelStr(Level), GetCurrentThreadId(), Message);
-+  WriteLog(Level, Output);
-+}
-+
- static void AssertHandler(const char* Message) {
-   const auto Output = fextl::fmt::format("A {}\n", Message);
--  if (WineDbgOut) {
--    WineDbgOut(Output.c_str());
--  } else if (LogFile) {
--    fwrite(Output.c_str(), 1, Output.size(), LogFile);
--  }
-+  WriteLog(LogMan::ASSERT, Output);
- }
- } // namespace
- 
-@@ -45,7 +50,9 @@ void Init() {
-     return;
-   }
- 
-+#ifndef FEX_HORIZON
-   WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
-+#endif
-   if (!WineDbgOut) {
-     const auto Path = fextl::fmt::format("{}\\fex-{}.log", getenv("LOCALAPPDATA"), GetCurrentProcessId());
-     LogFile = fopen(Path.c_str(), "a");
-diff --git a/Source/Windows/Common/OvercommitTracker.h b/Source/Windows/Common/OvercommitTracker.h
-index 440433e..d13766a 100644
---- a/Source/Windows/Common/OvercommitTracker.h
-+++ b/Source/Windows/Common/OvercommitTracker.h
-@@ -2,6 +2,7 @@
- #pragma once
- 
- #include <FEXCore/Utils/IntervalList.h>
-+#include <FEXCore/Utils/LogManager.h>
- #include <thread>
- #include <shared_mutex>
- 
-@@ -46,7 +47,13 @@ public:
-       {
-         static constexpr size_t MaxFaultCommitSize = 1024 * 64;
-         const auto AlignedFaultAddress = reinterpret_cast<void*>(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK);
--        return VirtualAlloc(AlignedFaultAddress, std::min(Query.Size, MaxFaultCommitSize), MEM_COMMIT, PAGE_READWRITE) != nullptr;
-+        const auto CommitSize = std::min(Query.Size, MaxFaultCommitSize);
-+        const auto Committed = VirtualAlloc(AlignedFaultAddress, CommitSize, MEM_COMMIT, PAGE_READWRITE);
-+        if (!Committed) {
-+          LogMan::Msg::EFmt("overcommit page commit failed: page {:X} size {:X}", reinterpret_cast<uint64_t>(AlignedFaultAddress),
-+                            static_cast<uint64_t>(CommitSize));
-+        }
-+        return Committed != nullptr;
-       }
-       return true;
-     }
