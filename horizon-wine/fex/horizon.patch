@@ -1314,18 +1314,21 @@ index af59a6e..2c48d14 100644
  }
  
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 167ae27..7fd40d4 100644
+index 167ae27..c2936be 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
-@@ -50,6 +50,7 @@ $end_info$
+@@ -50,7 +50,10 @@ $end_info$
  #include "BTInterface.h"
  #include "Windows/Common/SHMStats.h"
  
 +#include <atomic>
  #include <cstdint>
++#include <cstddef>
++#include <cstring>
  #include <cstdio>
  #include <type_traits>
-@@ -209,7 +210,7 @@ void WriteModuleRVA(HMODULE Module, LONG RVA, T Data) {
+ #include <mutex>
+@@ -209,7 +212,7 @@ void WriteModuleRVA(HMODULE Module, LONG RVA, T Data) {
    ULONG Prot;
    NtProtectVirtualMemoryNative(NtCurrentProcess(), &ProtAddress, &ProtSize, PAGE_READWRITE, &Prot);
    *reinterpret_cast<T*>(Address) = Data;
@@ -1334,7 +1337,262 @@ index 167ae27..7fd40d4 100644
  }
  
  void PatchCallChecker() {
-@@ -783,6 +784,9 @@ NTSTATUS ProcessInit() {
+@@ -347,11 +350,246 @@ bool InitSyscalls() {
+   return true;
+ }
+ 
++namespace {
++// Diagnostic record of a mapped image, filled from HandleImageMap. The loader list is only walked there: the loader
++// notification runs with the loader lock held by the calling thread, so no other thread can be relinking it.
++struct ImageSnapshotEntry {
++  uint64_t Base;
++  uint64_t Size;
++  char Name[64];
++};
++
++constexpr size_t MaxImageSnapshotEntries = 512;
++ImageSnapshotEntry ImageSnapshots[MaxImageSnapshotEntries] {};
++size_t ImageSnapshotCount {};
++
++std::atomic<uint64_t> DiagnosticEpoch;
++
++uint64_t ElapsedMs() {
++  LARGE_INTEGER Now;
++  NtQuerySystemTime(&Now);
++  const auto Ticks = static_cast<uint64_t>(Now.QuadPart);
++  auto Epoch = DiagnosticEpoch.load();
++  if (!Epoch) {
++    DiagnosticEpoch.compare_exchange_strong(Epoch, Ticks);
++    Epoch = DiagnosticEpoch.load();
++  }
++  return Ticks > Epoch ? (Ticks - Epoch) / 10000 : 0;
++}
++
++// Minimal x64 views of LDR_DATA_TABLE_ENTRY and PEB_LDR_DATA, limited to the fields needed to resolve an image base to
++// its name.
++struct LdrEntryView {
++  uint8_t UpToDllBase[0x30];
++  uint8_t* DllBase;
++  uint8_t* EntryPoint;
++  uint32_t SizeOfImage;
++  uint8_t UpToBaseName[0x58 - 0x44];
++  uint16_t BaseNameLength;
++  uint16_t BaseNameMaximumLength;
++  uint32_t BaseNamePadding;
++  const wchar_t* BaseNameBuffer;
++};
++static_assert(offsetof(LdrEntryView, DllBase) == 0x30);
++static_assert(offsetof(LdrEntryView, SizeOfImage) == 0x40);
++static_assert(offsetof(LdrEntryView, BaseNameLength) == 0x58);
++static_assert(offsetof(LdrEntryView, BaseNameBuffer) == 0x60);
++
++struct LdrDataView {
++  uint32_t Length;
++  uint8_t Initialized;
++  uint8_t Padding[3];
++  void* SsHandle;
++  LIST_ENTRY InLoadOrderModuleList;
++  LIST_ENTRY InMemoryOrderModuleList;
++};
++static_assert(offsetof(LdrDataView, InMemoryOrderModuleList) == 0x20);
++
++fextl::string ImageNameFromLoader(uint64_t Base) {
++  fextl::string Name;
++  const auto* Ldr = reinterpret_cast<const LdrDataView*>(GetCurrentPEB()->LdrData);
++  const LIST_ENTRY* Head = Ldr ? &Ldr->InMemoryOrderModuleList : nullptr;
++  size_t Steps = 0;
++  for (const LIST_ENTRY* Link = Head ? Head->Flink : nullptr; Link && Link != Head && Steps < MaxImageSnapshotEntries;
++       Link = Link->Flink, Steps++) {
++    const auto* Entry = reinterpret_cast<const LdrEntryView*>(reinterpret_cast<uintptr_t>(Link) - 0x10);
++    if (reinterpret_cast<uint64_t>(Entry->DllBase) != Base || !Entry->BaseNameBuffer) {
++      continue;
++    }
++    const auto Length = static_cast<uint16_t>(Entry->BaseNameLength / sizeof(wchar_t));
++    for (uint16_t i = 0; i < Length && Name.size() < sizeof(ImageSnapshotEntry::Name) - 1; i++) {
++      const wchar_t c = Entry->BaseNameBuffer[i];
++      Name.push_back(c >= 0x20 && c < 0x7f ? static_cast<char>(c) : '?');
++    }
++    break;
++  }
++  return Name;
++}
++
++uint64_t ImageSize(uint64_t Base) {
++  const auto* Nt = RtlImageNtHeader(reinterpret_cast<HMODULE>(Base));
++    const auto Size = Nt ? static_cast<uint64_t>(Nt->OptionalHeader.SizeOfImage) : 0u;
++  return Size ? Size : 0x1000;
++}
++
++void CopyImageName(char (&Destination)[sizeof(ImageSnapshotEntry::Name)], std::string_view Name) {
++  size_t i = 0;
++  for (; i < Name.size() && i < sizeof(ImageSnapshotEntry::Name) - 1; i++) {
++    Destination[i] = Name[i];
++  }
++  Destination[i] = 0;
++}
++
++// Records the image, or refreshes it when the same address is mapped again. Names that were unknown at map time are
++// resolved on later calls, once the loader has them.
++void RecordImageSnapshot(uint64_t Base, std::string_view Name) {
++  std::scoped_lock Lock(ThreadCreationMutex);
++
++  size_t Slot = ImageSnapshotCount;
++  for (size_t i = 0; i < ImageSnapshotCount; i++) {
++    if (ImageSnapshots[i].Base == Base) {
++      Slot = i;
++    } else if (!ImageSnapshots[i].Name[0]) {
++      CopyImageName(ImageSnapshots[i].Name, ImageNameFromLoader(ImageSnapshots[i].Base));
++    }
++  }
++  if (Slot == MaxImageSnapshotEntries) {
++    return;
++  }
++
++  auto& Entry = ImageSnapshots[Slot];
++  Entry.Base = Base;
++  Entry.Size = ImageSize(Base);
++  CopyImageName(Entry.Name, Name);
++  if (Slot == ImageSnapshotCount) {
++    ImageSnapshotCount++;
++  }
++}
++
++// Describes an address inside a recorded image as name+offset.
++bool DescribeImageAddress(uint64_t Address, fextl::string& Out) {
++  std::scoped_lock Lock(ThreadCreationMutex);
++  for (size_t i = 0; i < ImageSnapshotCount; i++) {
++    const auto& Entry = ImageSnapshots[i];
++    if (Address >= Entry.Base && Address < Entry.Base + Entry.Size) {
++      Out = fmt::format("{}+{:X}", Entry.Name[0] ? Entry.Name : "<unnamed>", Address - Entry.Base);
++      return true;
++    }
++  }
++  return false;
++}
++
++bool IsReadable(uint64_t Address) {
++  MEMORY_BASIC_INFORMATION Info {};
++  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
++    return false;
++  }
++  return Info.State == MEM_COMMIT && !(Info.Protect & PAGE_GUARD) && (Info.Protect & 0xff) != PAGE_NOACCESS;
++}
++
++// Best effort classification of the instruction preceding an address, to tell return addresses from data pointers.
++fextl::string PrecedingCallKind(uint64_t Address) {
++  if (!IsReadable(Address - 8)) {
++    return {};
++  }
++  const auto At = [&](int64_t Offset) { return *reinterpret_cast<const uint8_t*>(Address + Offset); };
++  if (At(-5) == 0xE8) {
++    int32_t Rel {};
++    memcpy(&Rel, reinterpret_cast<const void*>(Address - 4), sizeof(Rel));
++    fextl::string TargetDesc;
++    const auto Target = Address + static_cast<int64_t>(Rel);
++    if (DescribeImageAddress(Target, TargetDesc)) {
++      return fmt::format(" call {}", TargetDesc);
++    }
++    return fextl::string(" call");
++  }
++  if (At(-6) == 0xFF && At(-5) == 0x15) {
++    return fextl::string(" call [rip]");
++  }
++  if ((At(-2) == 0xFF && (At(-1) & 0xF8) == 0xD0) || (At(-3) == 0xFF && (At(-2) & 0xF8) == 0xD0)) {
++    return fextl::string(" call reg");
++  }
++  return fextl::string();
++}
++
++// Called right before a guest exception is handed to the guest: records the guest registers, the faulting instruction
++// and the return addresses found on the guest stack (as image+offset) to locate the failing guest code without a guest
++// debugger. Full output for the first faults, then only every Nth one.
++void DumpGuestFault(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec) {
++  static std::atomic<uint32_t> DumpCount;
++  const auto Count = DumpCount.fetch_add(1, std::memory_order_relaxed) + 1;
++  if (Count > 16 && Count % 32 != 0) {
++    return;
++  }
++
++  const auto& State = Thread->CurrentFrame->State;
++  const auto G = [&](auto Reg) { return State.gregs[Reg]; };
++  const auto* Info = Rec.ExceptionInformation;
++  LogMan::Msg::EFmt("guest fault dump #{} ms {}: code {:X} at {:X} info {:X}/{:X} tid {:X} callret_sp {:X}", Count, ElapsedMs(),
++                    static_cast<uint32_t>(Rec.ExceptionCode), reinterpret_cast<uint64_t>(Rec.ExceptionAddress),
++                    Rec.NumberParameters > 0 ? Info[0] : 0, Rec.NumberParameters > 1 ? Info[1] : 0, GetCurrentThreadId(),
++                    State.callret_sp);
++  LogMan::Msg::EFmt("  rip {:X} rsp {:X} rbp {:X} rax {:X} rbx {:X} rcx {:X} rdx {:X} rsi {:X} rdi {:X}", State.rip,
++                    G(FEXCore::X86State::REG_RSP), G(FEXCore::X86State::REG_RBP), G(FEXCore::X86State::REG_RAX),
++                    G(FEXCore::X86State::REG_RBX), G(FEXCore::X86State::REG_RCX), G(FEXCore::X86State::REG_RDX),
++                    G(FEXCore::X86State::REG_RSI), G(FEXCore::X86State::REG_RDI));
++  LogMan::Msg::EFmt("  r8 {:X} r9 {:X} r10 {:X} r11 {:X} r12 {:X} r13 {:X} r14 {:X} r15 {:X}", G(FEXCore::X86State::REG_R8),
++                    G(FEXCore::X86State::REG_R9), G(FEXCore::X86State::REG_R10), G(FEXCore::X86State::REG_R11),
++                    G(FEXCore::X86State::REG_R12), G(FEXCore::X86State::REG_R13), G(FEXCore::X86State::REG_R14),
++                    G(FEXCore::X86State::REG_R15));
++
++  const auto Rip = State.rip;
++  if (IsReadable(Rip) && IsReadable(Rip + 23)) {
++    fextl::string Bytes;
++    for (size_t i = 0; i < 24; i++) {
++      Bytes += fmt::format("{:02X}", *reinterpret_cast<const uint8_t*>(Rip + i));
++    }
++    LogMan::Msg::EFmt("  code: {}", Bytes);
++  }
++
++  // Walk up the guest stack as far as it stays readable and print every slot that holds an address inside an image, or
++  // a pointer to one (objects: the first slot is the vtable).
++  fextl::string Desc, TargetDesc;
++  bool PageReadable = false;
++  size_t Shown = 0;
++  for (size_t Offset = 0; Offset < 0x800 && Shown < 96; Offset += 8) {
++    const auto Slot = State.gregs[FEXCore::X86State::REG_RSP] + Offset;
++    if (Offset == 0 || (Slot & 0xfff) == 0) {
++      PageReadable = IsReadable(Slot);
++      if (!PageReadable && Offset != 0) {
++        break;
++      }
++    }
++    if (!PageReadable) {
++      continue;
++    }
++    const auto Value = *reinterpret_cast<const uint64_t*>(Slot);
++    if (!Value) {
++      continue;
++    }
++    if (DescribeImageAddress(Value, Desc)) {
++      Desc += PrecedingCallKind(Value);
++    } else if (IsReadable(Value) && DescribeImageAddress(*reinterpret_cast<const uint64_t*>(Value), TargetDesc)) {
++      Desc = "-> " + TargetDesc;
++    } else {
++      continue;
++    }
++    Shown++;
++    LogMan::Msg::EFmt("  [rsp+{:03X}] {:X}{}", Offset, Value, Desc);
++  }
++}
++} // namespace
++
+ void HandleImageMap(uint64_t Address, bool MainImage = false) {
+   fextl::string ModulePath = FEX::Windows::GetSectionFilePath(Address);
++  if (ModulePath.empty()) {
++    // The mapped filename query returns nothing on Horizon, fall back to what the loader recorded.
++    ModulePath = ImageNameFromLoader(Address);
++  }
+   fextl::string ModuleName = fextl::string {FEX::Windows::BaseName(ModulePath)};
+   InvalidationTracker->HandleImageMap(ModuleName, Address);
+   ImageTracker->HandleImageMap(ModulePath, Address, MainImage);
++  RecordImageSnapshot(Address, ModuleName);
+ }
+ 
+ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
+@@ -654,6 +892,7 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
+   auto GuestContext = StoreStateToPackedECContext(Thread, HostContext.Fpcr, HostContext.Fpsr);
+   LogMan::Msg::DFmt("pc: {:X} rip: {:X}", HostContext.Pc, GuestContext.Pc);
+ 
++  DumpGuestFault(Thread, Rec);
+   RaiseException(Thread, Rec, GuestContext);
+ }
+ 
+@@ -783,6 +1022,9 @@ NTSTATUS ProcessInit() {
  
    FEX::Windows::Allocator::SetupHooks(NtDll);
    FEX::Windows::UnixLib::Init(NtDll);
@@ -1344,7 +1602,7 @@ index 167ae27..7fd40d4 100644
    if (FEX::Windows::UnixLib::Available()) {
      FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
    }
-@@ -855,6 +859,17 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+@@ -855,6 +1097,17 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
    FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
    LogMan::Msg::DFmt("Exception: Code: {:X} Address: {:X}", Exception->ExceptionCode, reinterpret_cast<uintptr_t>(Exception->ExceptionAddress));
  
@@ -1352,8 +1610,8 @@ index 167ae27..7fd40d4 100644
 +  const auto Count = ExceptionCount.fetch_add(1, std::memory_order_relaxed) + 1;
 +  if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Count <= 128 || Count % 4096 == 0) {
 +    const auto* Info = Exception->ExceptionInformation;
-+    LogMan::Msg::EFmt("exception #{}: code {:X} at {:X} info {:X}/{:X}/{:X} pc {:X} sp {:X} x17 {:X} tid {:X} thread {:X} rip {:X} callret_sp {:X}",
-+                      Count, static_cast<uint32_t>(Exception->ExceptionCode), reinterpret_cast<uint64_t>(Exception->ExceptionAddress), Info[0],
++    LogMan::Msg::EFmt("exception #{} ms {}: code {:X} at {:X} info {:X}/{:X}/{:X} pc {:X} sp {:X} x17 {:X} tid {:X} thread {:X} rip {:X} callret_sp {:X}",
++                      Count, ElapsedMs(), static_cast<uint32_t>(Exception->ExceptionCode), reinterpret_cast<uint64_t>(Exception->ExceptionAddress), Info[0],
 +                      Exception->NumberParameters > 1 ? Info[1] : 0, Exception->NumberParameters > 2 ? Info[2] : 0, NativeContext->Pc,
 +                      NativeContext->Sp, NativeContext->X17, GetCurrentThreadId(), reinterpret_cast<uint64_t>(Thread),
 +                      Thread->CurrentFrame->State.rip, Thread->CurrentFrame->State.callret_sp);
@@ -1362,7 +1620,7 @@ index 167ae27..7fd40d4 100644
    if (NativeContext->Pc == reinterpret_cast<uint64_t>(&ExitFunctionSuspendPoint)) {
      // A suspend interrupt can occur in ExitFunctionEC before InSimulation is unset and set SuspendDoorbell. If this
      // occurs then it is still our duty to cooperatively suspend with an appropriate context. To support this, after
-@@ -871,13 +886,29 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+@@ -871,13 +1124,29 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
        return true;
      }
  
@@ -1393,7 +1651,7 @@ index 167ae27..7fd40d4 100644
        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
        if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
            CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
-@@ -909,6 +940,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+@@ -909,6 +1178,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
    }
  
    if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
@@ -1404,7 +1662,7 @@ index 167ae27..7fd40d4 100644
      LogMan::Msg::DFmt("Passing through exception");
      return false;
    }
-@@ -952,6 +987,8 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
+@@ -952,6 +1225,8 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
  
    const auto CPUArea = GetCPUArea();
    if (!CPUArea.ThreadState()) {
@@ -1413,7 +1671,7 @@ index 167ae27..7fd40d4 100644
      return STATUS_SUCCESS;
    }
  
-@@ -1141,6 +1178,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1141,6 +1416,17 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
    if (!InvalidationTracker || !ThreadState) {
      return;
    }
@@ -1431,7 +1689,7 @@ index 167ae27..7fd40d4 100644
  
    // On file read this can cause JIT code invalidations. FEX previously used to hold locks on `CodeInvalidationMutex` and `ThreadCreationMutex` during
    // this. This was a problem that file reads are blocking and may necessarily never return. A simple unit-test that holds a blocking read, then tries
-@@ -1190,6 +1238,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+@@ -1190,6 +1476,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
  }
  
  NTSTATUS ThreadInit() {
@@ -1441,7 +1699,7 @@ index 167ae27..7fd40d4 100644
    std::scoped_lock Lock(ThreadCreationMutex);
    FEX::Windows::InitCRTThread();
    const auto CPUArea = GetCPUArea();
-@@ -1221,6 +1272,12 @@ NTSTATUS ThreadInit() {
+@@ -1221,6 +1510,12 @@ NTSTATUS ThreadInit() {
    Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
  
    FEX::Windows::CallRetStack::InitializeThread(Thread);
@@ -1454,7 +1712,7 @@ index 167ae27..7fd40d4 100644
    Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
    Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
    CPUArea.StateFrame() = Thread->CurrentFrame;
-@@ -1276,14 +1333,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -1276,14 +1571,18 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
    if (!Self) {
      CONTEXT TmpContext;
      // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
@@ -1476,7 +1734,7 @@ index 167ae27..7fd40d4 100644
      return Err;
    }
  
-@@ -1307,6 +1368,12 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -1307,6 +1606,12 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
    // GDT and LDT are mirrored, only free one.
    delete[] ThreadState->CurrentFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT];
  
