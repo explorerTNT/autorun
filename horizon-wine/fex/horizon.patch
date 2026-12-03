@@ -2043,3 +2043,150 @@ index 2534ee4..dd8ae13 100644
  void WINAPI RtlReleasePebLock(void);
  void WINAPI RtlReleaseSRWLockExclusive(RTL_SRWLOCK*);
  NTSTATUS WINAPI RtlSleepConditionVariableSRW(RTL_CONDITION_VARIABLE*, RTL_SRWLOCK*, const LARGE_INTEGER*, ULONG);
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index cda6667..1ff51a9 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -874,6 +874,19 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+       return true;
+     }
+ 
++    const uint64_t EnterEC = CPUArea.DispatcherLoopTopEnterEC();
++    if (Exception->ExceptionInformation[0] == 0 && NativeContext->Pc >= EnterEC && NativeContext->Pc < EnterEC + 0x80 &&
++        (FaultAddress == NativeContext->X17 || FaultAddress == NativeContext->X17 + 8)) {
++      const auto Info = FEX::Windows::CallRetStack::GetInfoThread(Thread);
++      LogMan::Msg::EFmt("EC entry read past call-ret stack: pc {:X} fault {:X} tid {:X} x9 {:X} callret_sp {:X} stack {:X}-{:X} "
++                        "frame {:X} thread {:X} emu stack {:X}-{:X}",
++                        NativeContext->Pc, FaultAddress, GetCurrentThreadId(), NativeContext->X9, NativeContext->X17,
++                        Info.AllocationBase, Info.AllocationEnd, reinterpret_cast<uint64_t>(CPUArea.StateFrame()),
++                        reinterpret_cast<uint64_t>(Thread), CPUArea.EmulatorStackLimit(), CPUArea.EmulatorStackBase());
++      NativeContext->X17 = Info.DefaultLocation;
++      return true;
++    }
++
+     if (FEX::Windows::JITGuardPage::HandleJITGuardPage(Thread, reinterpret_cast<void*>(FaultAddress), NativeContext->X,
+                                                        reinterpret_cast<__uint128_t*>(NativeContext->V), &NativeContext->Pc)) {
+       return true;
+@@ -913,6 +926,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+   }
+ 
+   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
++    if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
++      LogMan::Msg::EFmt("passing through access violation: fault {:X} pc {:X} sp {:X} tid {:X}", Exception->ExceptionInformation[1],
++                        NativeContext->Pc, NativeContext->Sp, GetCurrentThreadId());
++    }
+     LogMan::Msg::DFmt("Passing through exception");
+     return false;
+   }
+@@ -956,6 +973,8 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
+ 
+   const auto CPUArea = GetCPUArea();
+   if (!CPUArea.ThreadState()) {
++    LogMan::Msg::EFmt("exception without thread state: code {:X} at {:X} pc {:X} tid {:X}", static_cast<uint32_t>(Exception->ExceptionCode),
++                      reinterpret_cast<uint64_t>(Exception->ExceptionAddress), NativeContext->Pc, GetCurrentThreadId());
+     return STATUS_SUCCESS;
+   }
+ 
+@@ -1239,6 +1258,12 @@ NTSTATUS ThreadInit() {
+   Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
+ 
+   FEX::Windows::CallRetStack::InitializeThread(Thread);
++  {
++    const auto Info = FEX::Windows::CallRetStack::GetInfoThread(Thread);
++    LogMan::Msg::EFmt("thread init: tid {:X} thread {:X} frame {:X} call-ret stack {:X}-{:X}", GetCurrentThreadId(),
++                      reinterpret_cast<uint64_t>(Thread), reinterpret_cast<uint64_t>(Thread->CurrentFrame), Info.AllocationBase,
++                      Info.AllocationEnd);
++  }
+   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
+   Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
+   CPUArea.StateFrame() = Thread->CurrentFrame;
+@@ -1329,6 +1354,12 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+   // GDT and LDT are mirrored, only free one.
+   delete[] ThreadState->CurrentFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT];
+ 
++  {
++    const auto Info = FEX::Windows::CallRetStack::GetInfoThread(ThreadState);
++    LogMan::Msg::EFmt("thread term: tid {:X} thread {:X} frame {:X} call-ret stack {:X}-{:X} self {}", ThreadTID,
++                      reinterpret_cast<uint64_t>(ThreadState), reinterpret_cast<uint64_t>(ThreadState->CurrentFrame), Info.AllocationBase,
++                      Info.AllocationEnd, Self);
++  }
+   FEX::Windows::CallRetStack::DestroyThread(ThreadState);
+   CTX->DestroyThread(ThreadState);
+   ::VirtualFree(reinterpret_cast<void*>(CPUArea.EmulatorStackLimit()), 0, MEM_RELEASE);
+diff --git a/Source/Windows/Common/Logging.cpp b/Source/Windows/Common/Logging.cpp
+index 21fbdfd..469cbb5 100644
+--- a/Source/Windows/Common/Logging.cpp
++++ b/Source/Windows/Common/Logging.cpp
+@@ -12,23 +12,28 @@
+ namespace {
+ void (*WineDbgOut)(const char* Message);
+ FILE* LogFile;
++size_t DebugLogBytes;
+ 
+-static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
+-  const auto Output = fextl::fmt::format("{} {:X} {}\n", LogMan::DebugLevelStr(Level), GetCurrentThreadId(), Message);
++template<typename T>
++static void WriteLog(LogMan::DebugLevels Level, const T& Output) {
+   if (WineDbgOut) {
+     WineDbgOut(Output.c_str());
+   } else if (LogFile) {
++    if (Level == LogMan::DEBUG && DebugLogBytes > (16u << 20)) return;
++    DebugLogBytes += Output.size();
+     fwrite(Output.c_str(), 1, Output.size(), LogFile);
++    fflush(LogFile);
+   }
+ }
+ 
++static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
++  const auto Output = fextl::fmt::format("{} {:X} {}\n", LogMan::DebugLevelStr(Level), GetCurrentThreadId(), Message);
++  WriteLog(Level, Output);
++}
++
+ static void AssertHandler(const char* Message) {
+   const auto Output = fextl::fmt::format("A {}\n", Message);
+-  if (WineDbgOut) {
+-    WineDbgOut(Output.c_str());
+-  } else if (LogFile) {
+-    fwrite(Output.c_str(), 1, Output.size(), LogFile);
+-  }
++  WriteLog(LogMan::ASSERT, Output);
+ }
+ } // namespace
+ 
+@@ -45,7 +50,9 @@ void Init() {
+     return;
+   }
+ 
++#ifndef FEX_HORIZON
+   WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
++#endif
+   if (!WineDbgOut) {
+     const auto Path = fextl::fmt::format("{}\\fex-{}.log", getenv("LOCALAPPDATA"), GetCurrentProcessId());
+     LogFile = fopen(Path.c_str(), "a");
+diff --git a/Source/Windows/Common/OvercommitTracker.h b/Source/Windows/Common/OvercommitTracker.h
+index 440433e..d13766a 100644
+--- a/Source/Windows/Common/OvercommitTracker.h
++++ b/Source/Windows/Common/OvercommitTracker.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #include <FEXCore/Utils/IntervalList.h>
++#include <FEXCore/Utils/LogManager.h>
+ #include <thread>
+ #include <shared_mutex>
+ 
+@@ -46,7 +47,13 @@ public:
+       {
+         static constexpr size_t MaxFaultCommitSize = 1024 * 64;
+         const auto AlignedFaultAddress = reinterpret_cast<void*>(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK);
+-        return VirtualAlloc(AlignedFaultAddress, std::min(Query.Size, MaxFaultCommitSize), MEM_COMMIT, PAGE_READWRITE) != nullptr;
++        const auto CommitSize = std::min(Query.Size, MaxFaultCommitSize);
++        const auto Committed = VirtualAlloc(AlignedFaultAddress, CommitSize, MEM_COMMIT, PAGE_READWRITE);
++        if (!Committed) {
++          LogMan::Msg::EFmt("overcommit page commit failed: page {:X} size {:X}", reinterpret_cast<uint64_t>(AlignedFaultAddress),
++                            static_cast<uint64_t>(CommitSize));
++        }
++        return Committed != nullptr;
+       }
+       return true;
+     }
