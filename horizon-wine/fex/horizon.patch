@@ -1314,10 +1314,10 @@ index af59a6e..2c48d14 100644
  }
  
 diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
-index ce36c1d..7b10c13 100644
+index ce36c1d..33adc1d 100644
 --- a/Source/Windows/ARM64EC/Module.S
 +++ b/Source/Windows/ARM64EC/Module.S
-@@ -67,6 +67,39 @@ ExitFunctionEC:
+@@ -67,6 +67,38 @@ ExitFunctionEC:
  
  .global ExitFunctionSuspendResumePoint
  ExitFunctionSuspendResumePoint:
@@ -1326,34 +1326,33 @@ index ce36c1d..7b10c13 100644
 +  // helper) holds its base while the helper runs.
 +  mov x16, sp
 +  and x17, x16, #0xfffffffffffffff0
-+  stp x16, x30, [x17, #-0xa0]!
++  stp x16, x30, [x17, #-0xb0]!
 +  stp x0, x1, [x17, #0x10]
-+  stp x2, x3, [x17, #0x18]
-+  stp x4, x5, [x17, #0x20]
-+  stp x6, x7, [x17, #0x28]
-+  stp x8, x9, [x17, #0x30]
-+  stp x10, x11, [x17, #0x38]
-+  stp x12, x13, [x17, #0x40]
-+  stp x14, x15, [x17, #0x48]
-+  str x19, [x17, #0x50]
++  stp x2, x3, [x17, #0x20]
++  stp x4, x5, [x17, #0x30]
++  stp x6, x7, [x17, #0x40]
++  stp x8, x9, [x17, #0x50]
++  stp x10, x11, [x17, #0x60]
++  stp x12, x13, [x17, #0x70]
++  stp x14, x15, [x17, #0x80]
++  str x19, [x17, #0x90]
 +  mov sp, x17
 +  mov x19, x17
 +  mov x0, x9
 +  bl "#FEXDiagTraceExit"
 +  ldp x0, x1, [x19, #0x10]
-+  ldp x2, x3, [x19, #0x18]
-+  ldp x4, x5, [x19, #0x20]
-+  ldp x6, x7, [x19, #0x28]
-+  ldp x8, x9, [x19, #0x30]
-+  ldp x10, x11, [x19, #0x38]
-+  ldp x12, x13, [x19, #0x40]
-+  ldp x14, x15, [x19, #0x48]
-+  ldr x17, [x19, #0x50]
++  ldp x2, x3, [x19, #0x20]
++  ldp x4, x5, [x19, #0x30]
++  ldp x6, x7, [x19, #0x40]
++  ldp x8, x9, [x19, #0x50]
++  ldp x10, x11, [x19, #0x60]
++  ldp x12, x13, [x19, #0x70]
++  ldp x14, x15, [x19, #0x80]
++  ldr x17, [x19, #0x90]
 +  ldr x16, [x19]
 +  ldr x30, [x19, #8]
 +  mov sp, x16
 +  mov x19, x17
-+
    // Either return to an exit thunk (return to ARM64EC function) or call an entry thunk (call to ARM64EC function).
    // It is assumed that a 'blr x16' instruction is only ever used to call into x86 code from an exit thunk, and that all
    // exported ARM64EC functions have a 4-byte offset to their entry thunk immediately before their first instruction.
